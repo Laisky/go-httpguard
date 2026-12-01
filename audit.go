@@ -1,11 +1,17 @@
 package httpguard
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io/ioutil"
+	"net/http"
 	"time"
 
 	"github.com/Laisky/go-chaining"
 	utils "github.com/Laisky/go-utils"
 	"github.com/Laisky/zap"
+	"github.com/pkg/errors"
 )
 
 type Audit struct{}
@@ -33,12 +39,39 @@ func (a *Audit) Entrypoint(c *chaining.Chain) (interface{}, error) {
 }
 
 func (a *Audit) PushAuditRecord(data map[string]interface{}) {
-	reqData := &utils.RequestData{
-		Data: data,
-	}
-	var resp interface{}
-	err := utils.RequestJSONWithClient(httpClient, "post", utils.Settings.GetString("audit"), reqData, &resp)
-	if err != nil {
+	if err := sendAuditRecord(utils.Settings.GetString("audit"), data); err != nil {
 		utils.Logger.Error("try to push audit log got error", zap.Error(err))
 	}
+}
+
+// sendAuditRecord uses standard reflection rather than the legacy JSON helper's
+// runtime-specific map iterator, which is incompatible with current Go.
+func sendAuditRecord(url string, data map[string]interface{}) error {
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return errors.Wrap(err, "marshal audit record")
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return errors.Wrap(err, "prepare audit request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return errors.Wrap(err, "send audit request")
+	}
+	defer resp.Body.Close()
+
+	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		return errors.Wrap(err, "read audit response")
+	}
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("audit endpoint returned HTTP %d", resp.StatusCode)
+	}
+	var output interface{}
+	if err := json.Unmarshal(body, &output); err != nil {
+		return errors.Wrap(err, "decode audit response")
+	}
+	return nil
 }

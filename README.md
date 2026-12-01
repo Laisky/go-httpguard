@@ -1,5 +1,21 @@
 # Go-HTTPGuard
 
+## Qualify the container HTTPS path
+
+On a Linux Docker host with Python 3 and OpenSSL available:
+
+```sh
+docker build --pull -t go-httpguard:local .
+python3 scripts/check-image-tls.py go-httpguard:local
+```
+
+This uses disposable containers and loopback-only HTTPS with a temporary
+certificate and fixture credentials. It checks that an unknown CA is rejected,
+then installs the fixture CA using Alpine's normal certificate management and
+verifies the authenticated proxy response and the audit JSON sent over HTTPS.
+The production image installs Alpine's CA bundle itself rather than copying it
+from the builder.
+
 Prepare:
 
 ```sh
