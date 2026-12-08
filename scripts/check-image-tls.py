@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the built Go-HTTPGuard image against a disposable HTTPS backend on Linux."""
+"""Verify Go-HTTPGuard against a disposable HTTPS backend on Linux."""
 
 import argparse
 import base64
@@ -9,6 +9,7 @@ import hmac
 import http.client
 import http.server
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import secrets
@@ -66,7 +67,7 @@ def request(address, cookie):
         return response.status, response.read()
 
 
-def check_guard(image, directory, backend, trust):
+def check_guard(target, directory, backend, trust, *, binary=False):
     """Check that a trusted backend works, and the same untrusted backend is rejected."""
     guard_port = port()
     secret = secrets.token_hex(32)
@@ -82,19 +83,29 @@ users:
         - "/"
 """, encoding='utf-8')
     name = 'httpguard-tls-' + uuid.uuid4().hex[:12]
-    command = [
-        'docker', 'run', '-d', '--name', name, '--network', 'host',
-        '--mount', f'type=bind,source={directory / "settings.yml"},target=/fixture/settings.yml,readonly',
-    ]
-    if trust:
-        command += [
-            '--entrypoint', '/bin/sh', '--mount',
-            f'type=bind,source={directory / "root.crt"},target=/usr/local/share/ca-certificates/fixture.crt,readonly',
-            image, '-ec', 'update-ca-certificates && exec ./go-httpguard --config=/fixture/settings.yml',
-        ]
+    process = None
+    if binary:
+        env = os.environ.copy()
+        if trust:
+            env['SSL_CERT_FILE'] = str(directory / 'root.crt')
+        process = subprocess.Popen(
+            [str(Path(target).resolve()), f'--config={directory / "settings.yml"}'],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
     else:
-        command += [image, '--config=/fixture/settings.yml']
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+        command = [
+            'docker', 'run', '-d', '--name', name, '--network', 'host',
+            '--mount', f'type=bind,source={directory / "settings.yml"},target=/fixture/settings.yml,readonly',
+        ]
+        if trust:
+            command += [
+                '--entrypoint', '/bin/sh', '--mount',
+                f'type=bind,source={directory / "root.crt"},target=/usr/local/share/ca-certificates/fixture.crt,readonly',
+                target, '-ec', 'update-ca-certificates && exec ./go-httpguard --config=/fixture/settings.yml',
+            ]
+        else:
+            command += [target, '--config=/fixture/settings.yml']
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
     try:
         for attempt in range(40):
             try:
@@ -122,15 +133,25 @@ users:
             else:
                 raise AssertionError('untrusted audit backend received a record')
     except Exception:
-        subprocess.run(['docker', 'logs', name], check=False)
+        if not binary:
+            subprocess.run(['docker', 'logs', name], check=False)
         raise
     finally:
-        subprocess.run(['docker', 'rm', '-f', name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if process is not None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        else:
+            subprocess.run(['docker', 'rm', '-f', name], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('image', help='locally built final image')
+    parser.add_argument('target', help='locally built final image or binary')
+    parser.add_argument('--binary', action='store_true', help='test a local executable instead of a Docker image')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
@@ -147,12 +168,13 @@ def main():
             worker = threading.Thread(target=backend.serve_forever)
             worker.start()
             try:
-                check_guard(args.image, directory, backend, False)
-                check_guard(args.image, directory, backend, True)
+                check_guard(args.target, directory, backend, False, binary=args.binary)
+                check_guard(args.target, directory, backend, True, binary=args.binary)
             finally:
                 backend.shutdown()
                 worker.join()
-    print('TLS image checks passed: rejects unknown CA, then proxies using the installed Alpine trust store.')
+    target = 'binary trust via SSL_CERT_FILE' if args.binary else 'the installed Alpine trust store'
+    print(f'TLS checks passed: rejects unknown CA, then proxies and audits using {target}.')
 
 
 if __name__ == '__main__':

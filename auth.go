@@ -2,58 +2,72 @@ package httpguard
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	chaining "github.com/Laisky/go-chaining"
-	utils "github.com/Laisky/go-utils"
-	"github.com/Laisky/zap"
-	"github.com/pkg/errors"
+	"github.com/Laisky/go-chaining"
+	glog "github.com/Laisky/go-utils/v7/log"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/valyala/fasthttp"
 )
 
+// Auth authenticates the legacy cookie or basic-auth header and applies the
+// configured per-user method and URL-prefix permissions.
 type Auth struct {
-	*utils.JWT
+	secret []byte
+	users  map[string]configuredUser
 }
 
+type configuredUser struct {
+	Username    string              `mapstructure:"username"`
+	Password    *string             `mapstructure:"password"`
+	Permissions map[string][]string `mapstructure:"permissions"`
+}
+
+// NewAuth reads the configured users and prepares an authenticator with the
+// supplied HS512 secret. Invalid startup settings are fatal.
 func NewAuth(secret string) *Auth {
-	j, err := utils.NewJWT([]byte(secret))
-	if err != nil {
-		utils.Logger.Panic("init auth got error", zap.Error(err))
+	if secret == "" {
+		glog.Shared.Panic("initialize auth: secret must not be empty")
 	}
 
-	return &Auth{
-		JWT: j,
+	var configured []configuredUser
+	if err := Settings.UnmarshalKey("users", &configured); err != nil {
+		glog.Shared.Panic("initialize auth: invalid users configuration")
 	}
+
+	users := make(map[string]configuredUser, len(configured))
+	for _, user := range configured {
+		// The original config lookup used the first occurrence of a username.
+		if _, exists := users[user.Username]; !exists {
+			users[user.Username] = user
+		}
+	}
+
+	return &Auth{secret: []byte(secret), users: users}
 }
 
+// Entrypoint rejects unauthenticated or unauthorized requests before forwarding.
 func (a *Auth) Entrypoint(c *chaining.Chain) (interface{}, error) {
 	ctx := c.GetVal().(*CtxMeta)
-
-	uinfo, err := a.loadUserInfo(ctx)
+	user, err := a.loadUserInfo(ctx)
 	if err != nil {
 		ctx.Ctx.Response.SetStatusCode(fasthttp.StatusForbidden)
-		return nil, err
+		return nil, fmt.Errorf("authenticate request: %w", err)
 	}
 
-	username := uinfo.username
-	expires := uinfo.expires
-	perms, err := a.loadPermissionsByName(username)
-	if err != nil {
+	configured, ok := a.users[user.username]
+	if !ok || !a.validateMethodAndPath(string(ctx.Ctx.Method()), string(ctx.Ctx.Path()), configured.Permissions) {
 		ctx.Ctx.Response.SetStatusCode(fasthttp.StatusForbidden)
-		return nil, errors.Wrap(err, "token is illegal")
+		return nil, errors.New("request is not allowed for this user")
 	}
 
-	ok := a.validateMethodAndPath(string(ctx.Ctx.Method()), string(ctx.Ctx.Path()), perms)
-	if !ok {
-		ctx.Ctx.Response.SetStatusCode(fasthttp.StatusForbidden)
-		return nil, fmt.Errorf("method [%v] is illegle", string(ctx.Ctx.Method()))
-	}
-
-	ctx.Meta[Username] = username
-	ctx.Meta[ExpiresAt] = expires
+	ctx.Meta[Username] = user.username
+	ctx.Meta[ExpiresAt] = user.expires
 	return ctx, nil
 }
 
@@ -62,145 +76,82 @@ type userInfo struct {
 	expires  time.Time
 }
 
-var basicAuthPrefix = []byte("Basic ")
-
-func (a *Auth) loadUserInfo(ctx *CtxMeta) (userinfo *userInfo, err error) {
-	token := ctx.Ctx.Request.Header.Cookie("token")
-	if len(token) > 0 { // auth by jwt
-		utils.Logger.Debug("validate by jwt...")
-		payload, err := a.validateToken(string(token))
-		if err != nil {
-			// return nil, errors.Wrap(err, "token is illegal")
-
-			// compatible for legacy token
-			utils.Logger.Warn("compatible legacy token", zap.Error(err), zap.String("payload", fmt.Sprint(payload)))
-			if !strings.Contains(err.Error(), "method") {
-				return nil, errors.Wrap(err, "token is illegal")
-			}
-		}
-
-		// compatible for legacy token
-		var (
-			usernamei, expiresi interface{}
-			username            string
-			expires             time.Time
-			ok                  bool
-		)
-		if usernamei, ok = payload[a.GetUserIDKey()]; !ok {
-			if usernamei, ok = payload["username"]; !ok {
-				return nil, errors.Errorf("unknown user key: %+v", payload)
-			}
-		}
-		username = usernamei.(string)
-		if expiresi, ok = payload[a.GetExpiresKey()]; !ok {
-			if expiresi, ok = payload["expires_at"]; !ok {
-				return nil, errors.Errorf("unknown user key: %+v", payload)
-			}
-			if expires, err = time.Parse(time.RFC3339, expiresi.(string)); err != nil {
-				return nil, errors.Wrapf(err, "unkndown format of expires: %v", expiresi.(string))
-			}
-		} else {
-			expires = expiresi.(time.Time)
-		}
-
-		return &userInfo{
-			username: username,
-			expires:  expires,
-		}, nil
+func (a *Auth) loadUserInfo(ctx *CtxMeta) (*userInfo, error) {
+	if token := ctx.Ctx.Request.Header.Cookie("token"); len(token) > 0 {
+		return a.validateToken(string(token))
 	}
 
-	// auth by basicaith
-	auth := ctx.Ctx.Request.Header.Peek("Authorization")
-	utils.Logger.Debug("got authorization auth", zap.String("auth'", string(auth)))
-	if len(auth) > 0 {
-		utils.Logger.Debug("validate by basic auth...")
-		payload, err := base64.StdEncoding.DecodeString(string(auth[len(basicAuthPrefix):]))
-		if err != nil {
-			return nil, errors.Wrap(err, "decode auth got error")
-		}
-
-		pair := bytes.SplitN(payload, []byte(":"), 2)
-		if len(pair) == 2 {
-			username := string(pair[0])
-			if pw, ok := a.loadPasswdByName(username); ok {
-				if string(pair[1]) == pw {
-					return &userInfo{
-						username: username,
-					}, nil
-				}
-			}
-		}
-		return nil, fmt.Errorf("auth length expect 2, but got %v", len(pair))
+	header := string(ctx.Ctx.Request.Header.Peek("Authorization"))
+	scheme, value, ok := strings.Cut(header, " ")
+	if !ok || !strings.EqualFold(scheme, "Basic") {
+		return nil, errors.New("basic authentication credentials are missing")
 	}
-
-	return nil, errors.New("auth failed")
-}
-
-func (a *Auth) loadPasswdByName(username string) (passwd string, ok bool) {
-	utils.Logger.Debug("loadPasswdByName", zap.String("username", username))
-	var umi map[interface{}]interface{}
-	for _, ui := range utils.Settings.Get("users").([]interface{}) {
-		umi = ui.(map[interface{}]interface{})
-		if umi["username"].(string) == username {
-			if pw, ok := umi["password"]; ok {
-				return pw.(string), true
-			}
-		}
-	}
-
-	utils.Logger.Debug("can not load password", zap.String("username", username))
-	return "", false
-}
-
-func (a *Auth) loadPermissionsByName(username string) (perm map[string][]string, err error) {
-	var (
-		umi, pi                 map[interface{}]interface{}
-		methodI, pathesI, pathI interface{}
-		pathes                  []string
-	)
-	perm = map[string][]string{}
-	for _, ui := range utils.Settings.Get("users").([]interface{}) {
-		umi = ui.(map[interface{}]interface{})
-		if umi["username"].(string) == username {
-			pi = umi["permissions"].(map[interface{}]interface{})
-			for methodI, pathesI = range pi {
-				pathes = []string{}
-				for _, pathI = range pathesI.([]interface{}) {
-					pathes = append(pathes, pathI.(string))
-				}
-				perm[methodI.(string)] = pathes
-			}
-
-			return
-		}
-	}
-
-	return nil, fmt.Errorf("username [%v] not exists in config", username)
-}
-
-// validateToken check username is legal
-func (a *Auth) validateToken(token string) (payload map[string]interface{}, err error) {
-	payload, err = a.Validate(token)
+	payload, err := base64.StdEncoding.DecodeString(value)
 	if err != nil {
-		return payload, errors.Wrap(err, "token not validate")
+		return nil, errors.New("invalid basic authentication encoding")
+	}
+	username, password, ok := bytes.Cut(payload, []byte(":"))
+	if !ok {
+		return nil, errors.New("invalid basic authentication fields")
+	}
+	user, ok := a.users[string(username)]
+	if !ok || user.Password == nil || subtle.ConstantTimeCompare(password, []byte(*user.Password)) != 1 {
+		return nil, errors.New("basic authentication rejected")
 	}
 
-	return
+	return &userInfo{username: user.Username}, nil
 }
 
-// validateMethodAndPath chech path & method is legal
-func (a *Auth) validateMethodAndPath(method, path string, permissions map[string][]string) (ok bool) {
-	utils.Logger.Debug("validateMethodAndPath", zap.String("method", method), zap.String("path", path))
-	for pm, pps := range permissions {
-		if strings.EqualFold(pm, method) {
-			utils.Logger.Debug("check method", zap.String("method", method))
-			for _, pp := range pps {
-				if strings.Index(path, pp) == 0 {
+func (a *Auth) validateToken(raw string) (*userInfo, error) {
+	claims := jwt.MapClaims{}
+	token, err := jwt.ParseWithClaims(raw, claims, func(*jwt.Token) (any, error) {
+		return a.secret, nil
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS512.Alg()}), jwt.WithJSONNumber())
+	if err != nil || !token.Valid {
+		return nil, errors.New("token verification failed")
+	}
+
+	user, exists := claims["uid"]
+	if !exists {
+		user = claims["username"]
+	}
+	username, ok := user.(string)
+	if !ok || username == "" {
+		return nil, errors.New("token user is missing or invalid")
+	}
+
+	expiry, err := claims.GetExpirationTime()
+	if err != nil {
+		return nil, errors.New("token expiration is invalid")
+	}
+	if expiry != nil {
+		return &userInfo{username: username, expires: expiry.Time.UTC()}, nil
+	}
+
+	if _, exists := claims["exp"]; exists {
+		return nil, errors.New("token expiration is invalid")
+	}
+	legacy, ok := claims["expires_at"].(string)
+	if !ok {
+		return nil, errors.New("token expiration is missing")
+	}
+	expires, err := time.Parse(time.RFC3339, legacy)
+	if err != nil || !expires.After(time.Now()) {
+		return nil, errors.New("legacy token expiration is invalid or has passed")
+	}
+
+	return &userInfo{username: username, expires: expires}, nil
+}
+
+func (_ *Auth) validateMethodAndPath(method, path string, permissions map[string][]string) bool {
+	for allowedMethod, prefixes := range permissions {
+		if strings.EqualFold(allowedMethod, method) {
+			for _, prefix := range prefixes {
+				if strings.HasPrefix(path, prefix) {
 					return true
 				}
 			}
 		}
 	}
-
 	return false
 }

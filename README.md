@@ -13,8 +13,16 @@ This uses disposable containers and loopback-only HTTPS with a temporary
 certificate and fixture credentials. It checks that an unknown CA is rejected,
 then installs the fixture CA using Alpine's normal certificate management and
 verifies the authenticated proxy response and the audit JSON sent over HTTPS.
-The production image installs Alpine's CA bundle itself rather than copying it
-from the builder.
+The runtime image installs Alpine's CA bundle itself rather than copying it
+from the builder. To exercise the same synthetic HTTPS behavior without Docker:
+
+```sh
+go build -o /tmp/go-httpguard ./entrypoints
+python3 scripts/check-image-tls.py --binary /tmp/go-httpguard
+```
+
+This legacy branch uses fasthttp, not Gin. Use Go 1.27 or newer to build it;
+the repository pins the stable Go 1.27 toolchain used for validation.
 
 Prepare:
 
@@ -34,7 +42,7 @@ Settings.yml:
 addr: "0.0.0.0:24215"
 audit: "http://xxx/httpguard/logs"
 backend: "http://xxx"
-secret: "123456"
+secret: "<configure-your-own-high-entropy-secret>"
 users:
   - username: "readonly"
     password: "readonly"
@@ -66,13 +74,10 @@ Each request should has the Cookie named `token`:
 
 ![demo](https://s3.laisky.com/uploads/2018/06/jwt-demo.jpg)
 
-You can try with readonly token:
-
-```
-eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJleHAiOjQ3MDE5NzgwNjEsInVpZCI6InJlYWRvbmx5In0.PRDnh3tpfxd2G4TDj29HW3QA5dZKq068AYaLSTpA2LQFuAZD-luXvorUfvIXGKY1ESkHVPbkvWEZaX7tTh2E8w
-```
-
-(You can generate HS512 token at [https://jwt.io/](https://jwt.io/))
+Sign tokens with HS512 and your configured secret. The `uid` must be listed
+in `users`, and the `exp` value is a Unix timestamp. If you use older signed
+tokens with `username` and RFC 3339 `expires_at`, both their signature and
+expiry are verified before forwarding.
 
 ![generate](https://s3.laisky.com/uploads/2019/12/go-httpguard.png)
 

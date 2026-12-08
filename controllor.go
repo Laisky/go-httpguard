@@ -1,14 +1,13 @@
 package httpguard
 
 import (
+	"fmt"
+
 	"github.com/Laisky/go-chaining"
-	"github.com/Laisky/go-utils"
+	glog "github.com/Laisky/go-utils/v7/log"
 	"github.com/Laisky/zap"
-	"github.com/pkg/errors"
 	"github.com/valyala/fasthttp"
 )
-
-var ()
 
 type CtxMeta struct {
 	Ctx  *fasthttp.RequestCtx
@@ -38,10 +37,10 @@ func (co *Controllor) MiddlewareChain(c *chaining.Chain) *chaining.Chain {
 }
 
 func (c *Controllor) Run() (err error) {
-	addr := utils.Settings.GetString("addr")
-	utils.Logger.Info("listen addr", zap.String("addr", addr))
+	addr := Settings.GetString("addr")
+	glog.Shared.Info("listen addr", zap.String("addr", addr))
 	if err := fasthttp.ListenAndServe(addr, fasthttp.CompressHandler(getRequestHandler(c))); err != nil {
-		return errors.Wrap(err, "try to listen server error")
+		return fmt.Errorf("listen for HTTP requests: %w", err)
 	}
 
 	return nil
@@ -51,7 +50,8 @@ func getRequestHandler(co *Controllor) func(ctx *fasthttp.RequestCtx) {
 	return func(ctx *fasthttp.RequestCtx) {
 		defer func() {
 			if err := recover(); err != nil {
-				utils.Logger.Error("requests got error", zap.Error(err.(error)))
+				glog.Shared.Error("request handler panicked")
+				ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
 			}
 		}()
 
@@ -61,7 +61,7 @@ func getRequestHandler(co *Controllor) func(ctx *fasthttp.RequestCtx) {
 		}, nil))
 
 		if c.GetError() != nil {
-			utils.Logger.Info("controllor got error", zap.Error(c.GetError()))
+			glog.Shared.Info("controllor got error", zap.Error(c.GetError()))
 		}
 	}
 }
